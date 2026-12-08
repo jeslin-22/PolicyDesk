@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 DEV_ONLY_SECRET = "dev-only-secret-change-me-before-production"
+_MIN_PRODUCTION_SECRET_LENGTH = 32
 
 
 @dataclass(frozen=True)
@@ -13,11 +14,11 @@ class Settings:
     env: str = "dev"
     secret_key: str = DEV_ONLY_SECRET
     database_path: str = "var/policydesk.db"
-    llm_provider: str = "offline"  # offline | gemini | openai
+    llm_provider: str = "offline"
+    embedding_provider: str = "offline"
     llm_api_key: str = ""
-    llm_model: str = "gemini-3.5-flash-lite"
     llm_api_url: str = ""
-    embedding_provider: str = "offline"  # offline | gemini
+    llm_model: str = "gemini-3.5-flash-lite"
     embedding_model: str = "gemini-embedding-2"
     price_input_per_million: float = 0.30
     price_output_per_million: float = 2.50
@@ -28,61 +29,83 @@ class Settings:
     max_question_chars: int = 500
     max_body_bytes: int = 64_000
     cache_ttl_seconds: int = 300
-    metrics_token: str = ""
     offline_delay_ms: int = 0
+    metrics_token: str = ""
 
     @property
     def is_prod(self) -> bool:
-        return self.env == "prod"
+        return self.env.lower() in {"prod", "production"}
 
 
-def load_settings(env: Mapping[str, str] | None = None) -> Settings:
-    """Read settings, and refuse to start with unsafe production values."""
-    source = os.environ if env is None else env
-    defaults = Settings()
+def _int_setting(environ: Mapping[str, str], name: str, default: int) -> int:
+    try:
+        return int(environ.get(name, "").strip() or str(default))
+    except ValueError as error:
+        raise RuntimeError(f"{name} must be an integer") from error
+
+
+def _float_setting(environ: Mapping[str, str], name: str, default: float) -> float:
+    try:
+        return float(environ.get(name, "").strip() or str(default))
+    except ValueError as error:
+        raise RuntimeError(f"{name} must be a number") from error
+
+
+def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
+    """Build validated settings from the process environment or a supplied mapping."""
+    source = os.environ if environ is None else environ
 
     def text(name: str, default: str) -> str:
         return source.get(name, "").strip() or default
 
-    def number(name: str, default: int) -> int:
-        return int(text(name, str(default)))
+    def integer(name: str, default: int) -> int:
+        return _int_setting(source, name, default)
 
-    app_env = text("APP_ENV", defaults.env)
-    secret = source.get("SECRET_KEY", "").strip()
-    if app_env == "prod" and (len(secret) < 32 or secret == DEV_ONLY_SECRET):
+    def number(name: str, default: float) -> float:
+        return _float_setting(source, name, default)
+
+    app_env = text("APP_ENV", "dev")
+    is_prod = app_env.lower() in {"prod", "production"}
+    configured_secret = source.get("SECRET_KEY", "").strip()
+
+    if is_prod and (
+        not configured_secret
+        or len(configured_secret.strip()) < _MIN_PRODUCTION_SECRET_LENGTH
+        or configured_secret == DEV_ONLY_SECRET
+    ):
         raise RuntimeError("SECRET_KEY must be a random value of 32+ characters")
-    if not secret:
-        # A fresh random key in development: sessions end when the app restarts.
-        secret = secrets.token_urlsafe(48)
 
-    settings = Settings(
-        env=app_env,
-        secret_key=secret,
-        database_path=text("DATABASE_PATH", defaults.database_path),
-        llm_provider=text("LLM_PROVIDER", defaults.llm_provider),
-        llm_api_key=text("LLM_API_KEY", ""),
-        llm_model=text("LLM_MODEL", defaults.llm_model),
-        llm_api_url=text("LLM_API_URL", ""),
-        embedding_provider=text("EMBEDDING_PROVIDER", defaults.embedding_provider),
-        embedding_model=text("EMBEDDING_MODEL", defaults.embedding_model),
-        price_input_per_million=float(
-            text("PRICE_INPUT_PER_MILLION", str(defaults.price_input_per_million))
-        ),
-        price_output_per_million=float(
-            text("PRICE_OUTPUT_PER_MILLION", str(defaults.price_output_per_million))
-        ),
-        monthly_token_budget=number("MONTHLY_TOKEN_BUDGET", defaults.monthly_token_budget),
-        rate_limit_per_minute=number("RATE_LIMIT_PER_MINUTE", defaults.rate_limit_per_minute),
-        login_limit_per_minute=number(
-            "LOGIN_LIMIT_PER_MINUTE", defaults.login_limit_per_minute
-        ),
-        session_minutes=number("SESSION_MINUTES", defaults.session_minutes),
-        cache_ttl_seconds=number("CACHE_TTL_SECONDS", defaults.cache_ttl_seconds),
-        metrics_token=text("METRICS_TOKEN", ""),
-        offline_delay_ms=number("OFFLINE_DELAY_MS", 0),
-    )
-    if settings.llm_provider != "offline" and not settings.llm_api_key:
+    secret_key = configured_secret or secrets.token_urlsafe(48)
+    llm_provider = text("LLM_PROVIDER", "offline")
+    embedding_provider = text("EMBEDDING_PROVIDER", "offline")
+    llm_api_key = text("LLM_API_KEY", "")
+    llm_api_url = text("LLM_API_URL", "")
+    if llm_provider != "offline" and not llm_api_key:
         raise RuntimeError("LLM_API_KEY is needed when LLM_PROVIDER is not 'offline'")
-    if settings.llm_provider == "openai" and not settings.llm_api_url:
+    if llm_provider == "openai" and not llm_api_url:
         raise RuntimeError("LLM_API_URL is needed when LLM_PROVIDER is 'openai'")
-    return settings
+    if embedding_provider == "gemini" and not llm_api_key:
+        raise RuntimeError("LLM_API_KEY must hold your Gemini key for embeddings")
+
+    return Settings(
+        env=app_env,
+        secret_key=secret_key,
+        database_path=text("DATABASE_PATH", "var/policydesk.db"),
+        llm_provider=llm_provider,
+        embedding_provider=embedding_provider,
+        llm_api_key=llm_api_key,
+        llm_api_url=llm_api_url,
+        llm_model=text("LLM_MODEL", "gemini-3.5-flash-lite"),
+        embedding_model=text("EMBEDDING_MODEL", "gemini-embedding-2"),
+        price_input_per_million=number("PRICE_INPUT_PER_MILLION", 0.30),
+        price_output_per_million=number("PRICE_OUTPUT_PER_MILLION", 2.50),
+        monthly_token_budget=integer("MONTHLY_TOKEN_BUDGET", 2_000_000),
+        rate_limit_per_minute=integer("RATE_LIMIT_PER_MINUTE", 30),
+        login_limit_per_minute=integer("LOGIN_LIMIT_PER_MINUTE", 10),
+        session_minutes=integer("SESSION_MINUTES", 30),
+        max_question_chars=integer("MAX_QUESTION_CHARS", 500),
+        max_body_bytes=integer("MAX_BODY_BYTES", 64_000),
+        cache_ttl_seconds=integer("CACHE_TTL_SECONDS", 300),
+        offline_delay_ms=integer("OFFLINE_DELAY_MS", 0),
+        metrics_token=text("METRICS_TOKEN", ""),
+    )
