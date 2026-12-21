@@ -1,33 +1,50 @@
-"""Load documents: parse, chunk, embed, store. Running it twice changes nothing."""
+"""Validate and save policy documents with embeddings."""
 
 import hashlib
 import json
 import re
 
-from app import repo
 from app.chunking import chunk_document
-from app.db import Database
 from app.domain import Invalid
-from app.ports import Embedder
+from app.repo import add_audit
+
 
 SAFE_ID = re.compile(r"^[a-z0-9][a-z0-9-]{1,60}$")
 
 
 def parse_front_matter(raw: str) -> tuple[dict[str, str], str]:
-    """Read the 'key: value' block between two '---' lines at the top of a file."""
-    parts = raw.split("---", 2)
-    if len(parts) != 3 or parts[0].strip():
-        raise Invalid("A document must start with a --- header block.")
+    """Read simple YAML-style front matter from a Markdown document."""
+
+    lines = raw.splitlines()
+
+    if not lines or lines[0].strip() != "---":
+        raise Invalid("Missing front matter")
+
+    try:
+        end = lines.index("---", 1)
+    except ValueError:
+        raise Invalid("Invalid front matter")
+
     meta = {}
-    for line in parts[1].strip().splitlines():
-        key, _, value = line.partition(":")
+
+    for line in lines[1:end]:
+        if ":" not in line:
+            continue
+
+        key, value = line.split(":", 1)
         meta[key.strip()] = value.strip()
-    return meta, parts[2].strip()
+
+    body = "\n".join(lines[end + 1:]).strip()
+
+    if not meta.get("title") or not meta.get("department"):
+        raise Invalid("Title and department are required")
+
+    return meta, body
 
 
 def ingest_document(
-    db: Database,
-    embedder: Embedder,
+    db,
+    embedder,
     tenant_id: str,
     actor_id: str,
     doc_id: str,
@@ -36,47 +53,120 @@ def ingest_document(
     body: str,
     now: float,
 ) -> str:
-    """Return 'created', 'updated' or 'unchanged'."""
-    if not SAFE_ID.match(doc_id) or not title.strip() or not SAFE_ID.match(department):
-        raise Invalid("Check the document id, title and department.")
+    """Save a document and its chunks without duplicate processing."""
+
+    # 1. Validate input
+    if not isinstance(doc_id, str) or not SAFE_ID.fullmatch(doc_id):
+        raise Invalid("Invalid document ID")
+
+    if not title or not title.strip():
+        raise Invalid("Title is required")
+
+    if not department or not department.strip():
+        raise Invalid("Department is required")
+
+    title = title.strip()
+    department = department.strip()
+
+    # 2. Split document into chunks
     pieces = chunk_document(body)
+
     if not pieces:
-        raise Invalid("The document has no text.")
-    digest = hashlib.sha256(
-        json.dumps([title, department, body, embedder.name]).encode()
-    ).hexdigest()
+        raise Invalid("Document body cannot be empty")
+
+    # 3. Generate content hash
+    content = json.dumps(
+        [title, department, body, embedder.name],
+        separators=(",", ":"),
+    )
+
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+    # 4. Check existing document inside a read transaction
     with db.session() as conn:
         old = conn.execute(
-            "SELECT content_hash, version FROM documents WHERE tenant_id = ? AND id = ?",
+            """
+            SELECT content_hash, version
+            FROM documents
+            WHERE tenant_id = ? AND id = ?
+            """,
             (tenant_id, doc_id),
         ).fetchone()
+
     if old and old["content_hash"] == digest:
         return "unchanged"
-    # Slow work (calling the embedding service) happens outside the transaction.
-    vectors = embedder.embed([f"{title}. {s}. {t}" for s, t in pieces], "document")
+
+    # 5. Generate embeddings OUTSIDE the database transaction
+    texts = [
+        f"{title}. {section}. {text}"
+        for section, text in pieces
+    ]
+
+    vectors = embedder.embed(texts, "document")
+
+    if len(vectors) != len(pieces):
+        raise Invalid("Embedding count does not match chunks")
+
+    # 6. Save document, chunks and audit log in one transaction
+    version = old["version"] + 1 if old else 1
+
     with db.session(write=True) as conn:
+
+        # Delete old document; its chunks are removed by CASCADE.
+        if old:
+            conn.execute(
+                """
+                DELETE FROM documents
+                WHERE tenant_id = ? AND id = ?
+                """,
+                (tenant_id, doc_id),
+            )
+
         conn.execute(
-            "DELETE FROM documents WHERE tenant_id = ? AND id = ?", (tenant_id, doc_id)
-        )  # old chunks go with it (ON DELETE CASCADE)
-        conn.execute(
-            "INSERT INTO documents VALUES (?, ?, ?, ?, ?, ?, ?)",
+            """
+            INSERT INTO documents
+                (tenant_id, id, title, department, version,
+                 content_hash, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
             (
                 tenant_id,
                 doc_id,
                 title,
                 department,
-                old["version"] + 1 if old else 1,
+                version,
                 digest,
                 now,
             ),
         )
-        conn.executemany(
-            "INSERT INTO chunks (tenant_id, doc_id, section, text, embedding, embed_model)"
-            " VALUES (?, ?, ?, ?, ?, ?)",
-            [
-                (tenant_id, doc_id, section, text, json.dumps(vector), embedder.name)
-                for (section, text), vector in zip(pieces, vectors, strict=True)
-            ],
+
+        for (section, text), vector in zip(
+            pieces, vectors, strict=True
+        ):
+            conn.execute(
+                """
+                INSERT INTO chunks
+                    (tenant_id, doc_id, section, text,
+                     embedding, embed_model)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    tenant_id,
+                    doc_id,
+                    section,
+                    text,
+                    json.dumps(vector),
+                    embedder.name,
+                ),
+            )
+
+        add_audit(
+            conn,
+            tenant_id,
+            actor_id,
+            "document_saved",
+            doc_id,
+            now,
         )
-        repo.add_audit(conn, tenant_id, actor_id, "document_saved", doc_id, now)
+
     return "updated" if old else "created"
